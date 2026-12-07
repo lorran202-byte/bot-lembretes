@@ -31,6 +31,8 @@ A resposta do aluno chega no **Inbox da Judot**. Você continua administrando tu
 
 Depois, no bot do Telegram: **👥 Alunos › nome › 📱 Cadastrar WhatsApp**, e em **⚙️ Ajustes › ⏰ Quanto tempo antes** escolha **30 min**.
 
+**Aviso das respostas no Telegram:** na Judot, cadastre um webhook apontando para `https://<seu-bot>.workers.dev/judot` (evento `message.received`) e guarde o segredo que ela devolve como **Secret** `JUDOT_WEBHOOK_SECRET` na Cloudflare. Quando o aluno toca em **Sim, vou** ou **Não vou**, o bot registra na agenda (✅ / ❌) e te avisa no Telegram.
+
 ---
 
 ## Instalação (uns 15 minutos, uma vez só)

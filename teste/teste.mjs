@@ -2,7 +2,8 @@
 // Rode com: npm run teste
 import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
-import worker, { entenderHorarios, _cron } from '../src/index.js';
+import worker, { entenderHorarios, _cron, lerEventoJudot } from '../src/index.js';
+import { createHmac } from 'node:crypto';
 import { localDate, localTime, weekday, toEpoch, addDays } from '../src/tempo.js';
 
 // ---------- D1 falso ----------
@@ -290,5 +291,42 @@ assert.match(ultimaPara(ADMIN).text, /Teste Sem Zap<\/b> cadastrado.*[\s\S]*star
 for (const d of ['menu', 'ag:0', 'al:lista', `al:ver:${nay.id}`, `al:tel:${nay.id}`]) await botao(ADMIN, d);
 assert.ok(!chamadas.some((c) => /undefined|NaN/.test(c.text || '')));
 console.log('✓ WhatsApp pela Judot: cadastro, 30 min antes, template, erro, editar');
+
+// ---------- 16. resposta pelo WhatsApp chega pelo webhook da Judot ----------
+env.JUDOT_WEBHOOK_SECRET = 'whsec_teste';
+await botao(ADMIN, `al:tel:${nay.id}`);
+await texto(ADMIN, '(98) 98127-8330');
+limpar();
+await botao(ADMIN, `it:env:${chaveNay}`, 60);
+assert.equal(judot().length, 1);
+const assinar = (corpo, t = Math.floor(Date.now() / 1000)) => `t=${t},v1=${createHmac('sha256', 'whsec_teste').update(`${t}.${corpo}`).digest('hex')}`;
+const webhook = async (obj, sig) => {
+  const corpo = JSON.stringify(obj);
+  return worker.fetch(new Request('https://bot.exemplo.workers.dev/judot', {
+    method: 'POST', headers: { 'X-Castilho-Signature': sig ?? assinar(corpo), 'Content-Type': 'application/json' }, body: corpo,
+  }), env);
+};
+// sem assinatura certa: recusado
+r = await webhook({ evento: 'message.received', dados: { de: '559881278330', texto: 'Não vou' } }, 't=1,v1=abc');
+assert.equal(r.status, 401);
+assert.equal(sqlite.prepare('SELECT status FROM sessoes WHERE chave = ?').get(chaveNay).status, 'whatsapp');
+// WhatsApp sem o 9 da frente, botão "Não vou"
+limpar();
+r = await webhook({ evento: 'message.received', dados: { de: '559881278330', tipo: 'button', texto: 'Não vou' } });
+assert.equal(r.status, 200);
+assert.equal(sqlite.prepare('SELECT status FROM sessoes WHERE chave = ?').get(chaveNay).status, 'cancelado');
+assert.match(ultimaPara(ADMIN).text, /❌ <b>Nayara<\/b> <b>não vai<\/b> ao treino de hoje/);
+// mudou de ideia
+limpar();
+await webhook({ event: 'message.received', data: { message: { from: '5598981278330', button: { text: 'Sim, vou' } } } });
+assert.equal(sqlite.prepare('SELECT status FROM sessoes WHERE chave = ?').get(chaveNay).status, 'confirmado');
+assert.match(ultimaPara(ADMIN).text, /✅ <b>Nayara<\/b> mudou de ideia e confirmou/);
+// outra mensagem qualquer ou de quem não é aluno: nada
+limpar();
+await webhook({ evento: 'message.received', dados: { de: '5598981278330', texto: 'bom dia prof' } });
+await webhook({ evento: 'message.received', dados: { de: '5511999990000', texto: 'Não vou' } });
+assert.equal(chamadas.length, 0);
+assert.equal(lerEventoJudot({ a: { b: { wa_id: '5599984776017', text: { body: 'Sim, vou' } } } }).texto, 'Sim, vou');
+console.log('✓ resposta pelo WhatsApp: assinatura, sem o 9, mudou de ideia, aviso no Telegram');
 
 console.log('\nTODOS OS TESTES PASSARAM ✅');

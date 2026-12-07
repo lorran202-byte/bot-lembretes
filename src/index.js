@@ -406,6 +406,93 @@ async function respostaAluno(env, cq, chave, vai) {
 }
 
 // ===================================================================
+// Respostas do aluno pelo WhatsApp (webhook da Judot)
+// ===================================================================
+
+/** Mesmo número? Compara DDD + 8 últimos dígitos (o WhatsApp às vezes tira o 9 da frente). */
+function mesmoTelefone(a, b) {
+  const x = String(a || '').replace(/\D/g, ''), y = String(b || '').replace(/\D/g, '');
+  if (!x || !y) return false;
+  const chave = (d) => {
+    if (d.startsWith('55')) d = d.slice(2);
+    return d.slice(0, 2) + '|' + d.slice(-8);
+  };
+  return chave(x) === chave(y);
+}
+
+/** Procura, em qualquer formato de evento, o telefone de quem mandou e o texto (ou botão tocado). */
+export function lerEventoJudot(ev) {
+  const achados = { telefone: null, texto: null, tipo: null, direcao: null };
+  const visitar = (o, prof = 0) => {
+    if (!o || typeof o !== 'object' || prof > 6) return;
+    for (const [k, v] of Object.entries(o)) {
+      const kk = k.toLowerCase();
+      if (typeof v === 'string' || typeof v === 'number') {
+        const sv = String(v);
+        if (!achados.telefone && ['de', 'from', 'wa_id', 'contato', 'telefone', 'phone'].includes(kk) && /\d{10,}/.test(sv)) achados.telefone = sv;
+        if (!achados.texto && ['texto', 'text', 'body', 'payload', 'title', 'botao'].includes(kk) && sv.trim()) achados.texto = sv.trim();
+        if (!achados.tipo && ['evento', 'event', 'type', 'tipo'].includes(kk)) achados.tipo = sv;
+        if (!achados.direcao && ['direcao', 'direction', 'autor', 'author'].includes(kk)) achados.direcao = sv;
+      }
+    }
+    for (const v of Object.values(o)) if (v && typeof v === 'object') visitar(v, prof + 1);
+  };
+  visitar(ev);
+  return achados;
+}
+
+const ehVou = (t) => /^\s*(sim,?\s*vou|vou)\b/i.test(t || '');
+const ehNaoVou = (t) => /^\s*n[aã]o\s*vou\b/i.test(t || '');
+
+async function respostaWhatsapp(env, ev) {
+  const { telefone, texto, direcao } = lerEventoJudot(ev);
+  if (!telefone || !texto) return 'ignorado';
+  if (direcao && /out|saida|sa[ií]da|ia|agente|empresa/i.test(direcao)) return 'ignorado';
+  const vai = ehVou(texto) ? true : ehNaoVou(texto) ? false : null;
+  if (vai === null) return 'ignorado';
+  const alunos = (await lerAlunos(env)).filter((a) => a.telefone && mesmoTelefone(a.telefone, telefone));
+  if (!alunos.length) return 'ignorado';
+  const ids = alunos.map((a) => a.id);
+  const agora = Date.now();
+  // o lembrete enviado mais recente desse aluno, de no máximo 12 h atrás e cujo treino não acabou há mais de 2 h
+  const ss = await todos(env,
+    `SELECT * FROM sessoes WHERE aluno_id IN (${ids.map(() => '?').join(',')}) AND enviado IS NOT NULL AND enviado > ? AND inicio > ? ORDER BY enviado DESC LIMIT 1`,
+    ...ids, agora - 12 * 3600000, agora - 2 * 3600000);
+  const s = ss[0];
+  if (!s) return 'ignorado';
+  const novo = vai ? 'confirmado' : 'cancelado';
+  if (s.status === novo) return 'repetido';
+  const mudouIdeia = s.status === 'confirmado' || s.status === 'cancelado';
+  await exec(env, 'UPDATE sessoes SET status = ?, respondido = ? WHERE chave = ?', novo, agora, s.chave);
+  const cfg = await lerConfig(env);
+  const quando = `${relativeDay(s.data)} às ${s.hora}`;
+  await avisarAdmin(env, cfg, vai
+    ? `✅ <b>${esc(s.nome)}</b> ${mudouIdeia ? 'mudou de ideia e ' : ''}confirmou o treino de ${esc(quando)}. <i>(WhatsApp)</i>`
+    : `❌ <b>${esc(s.nome)}</b> ${mudouIdeia ? 'mudou de ideia: ' : ''}<b>não vai</b> ao treino de ${esc(quando)}. <i>(WhatsApp)</i>`);
+  return novo;
+}
+
+async function hmacHex(segredo, msg) {
+  const k = await crypto.subtle.importKey('raw', new TextEncoder().encode(segredo), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(msg));
+  return [...new Uint8Array(sig)].map((x) => x.toString(16).padStart(2, '0')).join('');
+}
+
+/** Assinatura da Judot: HMAC-SHA256 de "<t>.<corpo>" no cabeçalho X-Castilho-Signature. */
+export async function assinaturaJudotOk(segredo, headers, corpo) {
+  const cab = headers.get('X-Castilho-Signature') || '';
+  if (!segredo || !cab) return false;
+  const partes = Object.fromEntries(cab.split(',').map((p) => p.trim().split('=')).filter((x) => x.length === 2));
+  const t = partes.t || headers.get('X-Castilho-Timestamp') || headers.get('X-Castilho-Time') || '';
+  const recebidas = [partes.v1, partes.sig, partes.s, partes.sha256, !cab.includes('=') ? cab : null, cab.replace(/^sha256=/, '')]
+    .filter(Boolean).map((x) => x.toLowerCase());
+  if (!t) return false;
+  if (Math.abs(Date.now() / 1000 - +t) > 600 && Math.abs(Date.now() - +t) > 600000) return false;
+  const esperado = await hmacHex(segredo, `${t}.${corpo}`);
+  return recebidas.includes(esperado);
+}
+
+// ===================================================================
 // Telas do personal (administrador)
 // ===================================================================
 
@@ -825,6 +912,26 @@ export default {
 
     if (!env.BOT_TOKEN) {
       return paginaHtml('Falta o token', `<h1>Falta o token do bot</h1><p class="muted">Adicione o segredo <code>BOT_TOKEN</code> nas configurações do Worker (Settings › Variables and Secrets) com o token que o @BotFather te deu.</p>`);
+    }
+
+    if (url.pathname === '/judot' && req.method === 'POST') {
+      const corpo = await req.text();
+      if (!env.JUDOT_WEBHOOK_SECRET) {
+        console.log('webhook da Judot sem JUDOT_WEBHOOK_SECRET; evento ignorado', corpo.slice(0, 500));
+        return new Response('sem segredo', { status: 503 });
+      }
+      if (!(await assinaturaJudotOk(env.JUDOT_WEBHOOK_SECRET, req.headers, corpo))) {
+        console.log('assinatura da Judot inválida', JSON.stringify(Object.fromEntries(req.headers)), corpo.slice(0, 500));
+        return new Response('assinatura inválida', { status: 401 });
+      }
+      try {
+        await prepararBanco(env);
+        const r = await respostaWhatsapp(env, JSON.parse(corpo));
+        if (r !== 'ignorado') console.log('resposta do aluno pelo WhatsApp:', r);
+      } catch (e) {
+        console.log('erro no webhook da Judot', e?.stack || e, corpo.slice(0, 500));
+      }
+      return new Response('ok');
     }
 
     if (url.pathname === '/telegram' && req.method === 'POST') {
