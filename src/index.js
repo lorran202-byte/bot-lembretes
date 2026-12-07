@@ -1,6 +1,8 @@
-// Bot de lembretes de treino para o Telegram, rodando no Cloudflare Workers (plano grátis).
+// Bot de lembretes de treino, rodando no Cloudflare Workers (plano grátis).
 // - O personal administra tudo pelo próprio Telegram (menus com botões).
-// - O aluno recebe o lembrete com os botões ✅ Vou / ❌ Não vou.
+// - O aluno recebe o lembrete com os botões ✅ Vou / ❌ Não vou:
+//   pelo WhatsApp oficial (Judot), se tiver telefone cadastrado e a Judot estiver configurada;
+//   senão, pelo Telegram.
 // - Um "cron" roda a cada minuto e envia os lembretes na hora certa.
 
 import { localDate, localTime, toEpoch, addDays, weekday, relativeDay, shortLabel, DIAS_CURTOS } from './tempo.js';
@@ -72,6 +74,56 @@ async function mostrar(env, chat, msgId, texto, teclado) {
 }
 
 // ===================================================================
+// WhatsApp oficial pela Judot
+// ===================================================================
+
+const JUDOT_API_PADRAO = 'https://qqyphyubrxyouaqicdbo.supabase.co/functions/v1';
+const judotAtivo = (env) => !!(env.JUDOT_TOKEN && env.JUDOT_PHONE_ID);
+
+/** Aceita "(98) 98127-8330", "98981278330", "+55 98 98127-8330"... e devolve "5598981278330". */
+export function normalizarTelefone(texto) {
+  let d = String(texto || '').replace(/\D/g, '');
+  if (d.startsWith('00')) d = d.slice(2);
+  if (d.length === 10 || d.length === 11) d = '55' + d;
+  if (!/^55\d{10,11}$/.test(d)) return null;
+  return d;
+}
+
+const telefoneBonito = (t) => {
+  const m = String(t || '').match(/^55(\d{2})(\d{4,5})(\d{4})$/);
+  return m ? `(${m[1]}) ${m[2]}-${m[3]}` : String(t || '');
+};
+
+/** Manda o template de lembrete aprovado na Meta. {{1}} = primeiro nome do aluno. */
+async function enviarJudot(env, para, nome) {
+  const base = (env.JUDOT_API || JUDOT_API_PADRAO).replace(/\/$/, '');
+  const r = await fetch(`${base}/whatsapp-send`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${env.JUDOT_TOKEN}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      phone_number_id: env.JUDOT_PHONE_ID,
+      para,
+      tipo: 'template',
+      template: {
+        nome: env.JUDOT_TEMPLATE || 'lembrete_treino',
+        idioma: env.JUDOT_IDIOMA || 'pt_BR',
+        componentes: [{ type: 'body', parameters: [{ type: 'text', text: primeiroNome(nome) || nome }] }],
+      },
+    }),
+  });
+  const corpo = await r.text();
+  let j = null;
+  try { j = JSON.parse(corpo); } catch {}
+  if (!r.ok || (j && (j.ok === false || j.erro || j.error))) {
+    const msg = j?.erro || j?.mensagem || j?.message || j?.error?.message || j?.error || corpo.slice(0, 200) || `HTTP ${r.status}`;
+    const e = new Error(`WhatsApp (Judot): ${typeof msg === 'string' ? msg : JSON.stringify(msg)}`);
+    e.status = r.status;
+    throw e;
+  }
+  return j;
+}
+
+// ===================================================================
 // Banco de dados (Cloudflare D1)
 // ===================================================================
 
@@ -90,6 +142,8 @@ let schemaOk = false;
 async function prepararBanco(env) {
   if (schemaOk) return;
   await env.DB.batch(SCHEMA.map((s) => env.DB.prepare(s)));
+  // bancos antigos: acrescenta a coluna do WhatsApp (dá erro se já existir, e tudo bem)
+  try { await env.DB.prepare('ALTER TABLE alunos ADD COLUMN telefone TEXT').run(); } catch {}
   schemaOk = true;
 }
 
@@ -184,10 +238,11 @@ const ROTULOS = {
   agendado: '⏰ lembrete às {envio}',
   enviando: '📤 enviando…',
   pendente: '⏳ sem resposta',
+  whatsapp: '📲 enviado no WhatsApp (a resposta chega na Judot)',
   confirmado: '✅ confirmou',
   cancelado: '❌ não vai',
   pulado: '🚫 lembrete cancelado',
-  sem_telegram: '⚠️ não ativou o Telegram',
+  sem_telegram: '⚠️ sem WhatsApp e sem Telegram ativado',
   erro: '⚠️ erro no envio',
   perdido: '— não enviado',
 };
@@ -256,17 +311,29 @@ async function avisarAdmin(env, cfg, texto, teclado) {
 async function enviarLembrete(env, cfg, item, forcar = false) {
   const a = item.aluno;
   if (forcar) await exec(env, 'DELETE FROM sessoes WHERE chave = ?', item.chave);
-  const statusInicial = a.chat_id ? 'enviando' : 'sem_telegram';
+  const peloWhats = judotAtivo(env) && !!a.telefone;
+  const statusInicial = peloWhats || a.chat_id ? 'enviando' : 'sem_telegram';
   const ins = await exec(env,
     'INSERT OR IGNORE INTO sessoes (chave, aluno_id, nome, chat_id, data, hora, inicio, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
     item.chave, a.id, a.nome, a.chat_id || null, item.data, item.hora, item.inicio, statusInicial);
   if (!ins.meta || ins.meta.changes !== 1) return null; // outro processo já cuidou
 
   const s = { chave: item.chave, nome: a.nome, data: item.data, hora: item.hora, chat_id: a.chat_id };
+  if (peloWhats) {
+    try {
+      await enviarJudot(env, a.telefone, a.nome);
+      await exec(env, 'UPDATE sessoes SET status = ?, enviado = ?, erro = NULL WHERE chave = ?', 'whatsapp', Date.now(), item.chave);
+      return { ...s, status: 'whatsapp' };
+    } catch (e) {
+      await exec(env, 'UPDATE sessoes SET status = ?, erro = ? WHERE chave = ?', 'erro', e.message, item.chave);
+      await avisarAdmin(env, cfg, `⚠️ Não consegui mandar o lembrete no WhatsApp para <b>${esc(a.nome)}</b> (${esc(item.hora)}).\n${esc(e.message)}`);
+      return { ...s, status: 'erro', erro: e.message };
+    }
+  }
   if (!a.chat_id) {
     await avisarAdmin(env, cfg,
-      `⚠️ <b>${esc(a.nome)}</b> tem treino ${esc(relativeDay(item.data))} às ${esc(item.hora)}, mas ainda não ativou os lembretes no Telegram.`,
-      kb([[b('🔗 Ver link de convite', `al:conv:${a.id}`)]]));
+      `⚠️ <b>${esc(a.nome)}</b> tem treino ${esc(relativeDay(item.data))} às ${esc(item.hora)}, mas ${judotAtivo(env) ? 'não tem WhatsApp cadastrado nem ativou os lembretes no Telegram' : 'ainda não ativou os lembretes no Telegram'}.`,
+      kb([judotAtivo(env) ? [b('📱 Cadastrar WhatsApp', `al:tel:${a.id}`)] : null, [b('🔗 Ver link de convite', `al:conv:${a.id}`)]]));
     return { ...s, status: 'sem_telegram' };
   }
   try {
@@ -381,7 +448,7 @@ async function telaItem(env, cfg, chat, msgId, chave) {
   const it = (await montarAgenda(env, cfg, desloc + 1)).find((i) => i.chave === chave);
   if (!it) return telaAgenda(env, cfg, chat, msgId, 0);
   const futuro = it.inicio > Date.now();
-  const enviado = ['pendente', 'confirmado', 'cancelado', 'erro'].includes(it.status);
+  const enviado = ['pendente', 'whatsapp', 'confirmado', 'cancelado', 'erro'].includes(it.status);
   const erro = it.sessao?.erro ? `\n${esc(it.sessao.erro)}` : '';
   return mostrar(env, chat, msgId,
     `<b>${esc(it.nome)}</b>\n${shortLabel(it.data)} às ${it.hora}\n\n${rotulo(it)}${erro}`, kb([
@@ -395,11 +462,12 @@ async function telaItem(env, cfg, chat, msgId, chave) {
 async function telaAlunos(env, cfg, chat, msgId) {
   const alunos = await lerAlunos(env);
   const linhas = alunos.map((a) => {
-    const st = !a.chat_id ? ' ⚠️' : !a.ativo ? ' ⏸' : '';
+    const temCanal = a.chat_id || (judotAtivo(env) && a.telefone);
+    const st = !temCanal ? ' ⚠️' : !a.ativo ? ' ⏸' : a.telefone && judotAtivo(env) ? ' 📱' : '';
     return [b(`${a.nome}${st}`, `al:ver:${a.id}`)];
   });
   const texto = alunos.length
-    ? `👥 <b>Alunos</b> (${alunos.length})\n\n⚠️ = ainda não ativou no Telegram\n⏸ = lembretes pausados`
+    ? `👥 <b>Alunos</b> (${alunos.length})\n\n${judotAtivo(env) ? '📱 = recebe pelo WhatsApp\n⚠️ = sem WhatsApp e sem Telegram' : '⚠️ = ainda não ativou no Telegram'}\n⏸ = lembretes pausados`
     : '👥 <b>Alunos</b>\n\nNenhum aluno cadastrado ainda.';
   return mostrar(env, chat, msgId, texto, kb([...linhas, [b('➕ Novo aluno', 'al:novo')], [b('⬅️ Menu', 'menu')]]));
 }
@@ -407,10 +475,17 @@ async function telaAlunos(env, cfg, chat, msgId) {
 async function telaAluno(env, cfg, chat, msgId, id) {
   const a = await lerAluno(env, id);
   if (!a) return telaAlunos(env, cfg, chat, msgId);
-  const st = !a.chat_id ? '⚠️ Ainda não ativou os lembretes (precisa tocar no link de convite)' : a.ativo ? '✅ Recebendo lembretes' : '⏸ Lembretes pausados';
+  const whats = judotAtivo(env) && a.telefone;
+  const st = !a.ativo ? '⏸ Lembretes pausados'
+    : whats ? '✅ Recebe os lembretes pelo WhatsApp'
+    : a.chat_id ? '✅ Recebe os lembretes pelo Telegram'
+    : judotAtivo(env) ? '⚠️ Cadastre o WhatsApp para receber os lembretes'
+    : '⚠️ Ainda não ativou os lembretes (precisa tocar no link de convite)';
+  const tel = a.telefone ? `\n📱 ${esc(telefoneBonito(a.telefone))}` : '';
   return mostrar(env, chat, msgId,
-    `<b>${esc(a.nome)}</b>\n\n🗓️ ${textoHorarios(a.horarios)}\n${st}`, kb([
+    `<b>${esc(a.nome)}</b>\n\n🗓️ ${textoHorarios(a.horarios)}${tel}\n${st}`, kb([
       [b('🕒 Mudar horários', `al:hor:${a.id}`), b('✏️ Mudar nome', `al:nom:${a.id}`)],
+      judotAtivo(env) ? [b(a.telefone ? '📱 Mudar WhatsApp' : '📱 Cadastrar WhatsApp', `al:tel:${a.id}`)] : null,
       [b(a.ativo ? '⏸ Pausar lembretes' : '▶️ Retomar lembretes', `al:atv:${a.id}`), b('🔗 Link de convite', `al:conv:${a.id}`)],
       [b('🗑 Excluir', `al:exc:${a.id}`)],
       [b('⬅️ Alunos', 'al:lista')],
@@ -523,6 +598,13 @@ const AJUDA =
   `Antes de cada treino o aluno recebe o lembrete com os botões ✅ Vou / ❌ Não vou, e você recebe o aviso aqui.\n\n` +
   `Comandos: /menu /hoje /amanha /alunos /novo /ajustes`;
 
+async function criarAluno(env, nome, hs, telefone) {
+  const id = novoId(8);
+  await exec(env, 'INSERT INTO alunos (id, nome, convite, ativo, horarios, criado, telefone) VALUES (?, ?, ?, 1, ?, ?, ?)',
+    id, nome, novoId(10), JSON.stringify(hs), Date.now(), telefone);
+  return id;
+}
+
 function iniciarNovoAluno(env, chat, msgId) {
   return Promise.all([
     salvarEstado(env, chat, { passo: 'novo_nome' }),
@@ -551,11 +633,26 @@ async function continuarConversa(env, cfg, chat, estado, texto) {
       await salvarEstado(env, chat, null);
       return telaAluno(env, cfg, chat, null, estado.id);
     }
-    const id = novoId(8);
-    await exec(env, 'INSERT INTO alunos (id, nome, convite, ativo, horarios, criado) VALUES (?, ?, ?, 1, ?, ?)',
-      id, estado.nome, novoId(10), JSON.stringify(hs), Date.now());
+    if (judotAtivo(env)) {
+      await salvarEstado(env, chat, { passo: 'novo_telefone', nome: estado.nome, hs });
+      return enviar(env, chat, `Qual o WhatsApp de <b>${esc(estado.nome)}</b>? (com DDD)\nEx: <code>(98) 98127-8330</code>`,
+        kb([[b('Pular (usar o Telegram)', 'al:semtel')], [b('Cancelar', 'menu')]]));
+    }
+    const id = await criarAluno(env, estado.nome, hs, null);
     await salvarEstado(env, chat, null);
     return telaConvite(env, cfg, chat, null, id, true);
+  }
+  if (p === 'novo_telefone' || p === 'telefone') {
+    const t = normalizarTelefone(texto);
+    if (!t) return enviar(env, chat, 'Não entendi o número. 🤔 Mande com DDD, por exemplo: <code>(98) 98127-8330</code>', kb([[b('Cancelar', p === 'telefone' ? `al:ver:${estado.id}` : 'menu')]]));
+    await salvarEstado(env, chat, null);
+    if (p === 'telefone') {
+      await exec(env, 'UPDATE alunos SET telefone = ? WHERE id = ?', t, estado.id);
+      return telaAluno(env, cfg, chat, null, estado.id);
+    }
+    const id = await criarAluno(env, estado.nome, estado.hs, t);
+    await enviar(env, chat, `✅ <b>${esc(estado.nome)}</b> cadastrado(a)! Os lembretes vão chegar no WhatsApp ${esc(telefoneBonito(t))}.`);
+    return telaAluno(env, cfg, chat, null, id);
   }
   if (p === 'nome_personal') {
     const nome = texto.replace(/\s+/g, ' ').slice(0, 40);
@@ -598,7 +695,7 @@ async function aoTocarBotao(env, cq) {
     const it = (await montarAgenda(env, cfg, desloc + 1)).find((i) => i.chave === chave);
     if (it && acao === 'env' && it.aluno) {
       const s = await enviarLembrete(env, cfg, it, true);
-      aviso = s?.status === 'pendente' ? 'Lembrete enviado ✅' : s?.status === 'sem_telegram' ? 'O aluno ainda não ativou o Telegram' : 'Não consegui enviar';
+      aviso = ['pendente', 'whatsapp'].includes(s?.status) ? 'Lembrete enviado ✅' : s?.status === 'sem_telegram' ? 'O aluno não tem WhatsApp nem Telegram' : 'Não consegui enviar';
     } else if (it && acao === 'pul' && it.aluno) {
       await exec(env, 'INSERT OR REPLACE INTO sessoes (chave, aluno_id, nome, chat_id, data, hora, inicio, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
         chave, it.aluno.id, it.aluno.nome, it.aluno.chat_id || null, it.data, it.hora, it.inicio, 'pulado');
@@ -613,6 +710,23 @@ async function aoTocarBotao(env, cq) {
     else if (acao === 'novo') await iniciarNovoAluno(env, chat, msgId);
     else if (acao === 'ver') await telaAluno(env, cfg, chat, msgId, arg);
     else if (acao === 'conv') await telaConvite(env, cfg, chat, msgId, arg);
+    else if (acao === 'tel') {
+      const a = await lerAluno(env, arg);
+      await salvarEstado(env, chat, { passo: 'telefone', id: arg });
+      await mostrar(env, chat, msgId, `📱 WhatsApp de <b>${esc(a?.nome)}</b> (com DDD):${a?.telefone ? `\nAtual: ${esc(telefoneBonito(a.telefone))}` : ''}\n\nEx: <code>(98) 98127-8330</code>`,
+        kb([a?.telefone ? [b('🗑 Tirar o WhatsApp', `al:teldel:${arg}`)] : null, [b('Cancelar', `al:ver:${arg}`)]]));
+    } else if (acao === 'teldel') {
+      await exec(env, 'UPDATE alunos SET telefone = NULL WHERE id = ?', arg);
+      await salvarEstado(env, chat, null);
+      await telaAluno(env, cfg, chat, msgId, arg);
+    } else if (acao === 'semtel') {
+      const est = await lerEstado(env, chat);
+      if (est?.passo === 'novo_telefone') {
+        const id = await criarAluno(env, est.nome, est.hs, null);
+        await salvarEstado(env, chat, null);
+        await telaConvite(env, cfg, chat, msgId, id, true);
+      } else await telaInicio(env, cfg, chat, msgId);
+    }
     else if (acao === 'hor') {
       const a = await lerAluno(env, arg);
       await salvarEstado(env, chat, { passo: 'horarios', id: arg });

@@ -15,6 +15,12 @@
       "database_id": "3d99fc34-628b-4292-936f-97949939ceb4"
     }
   ],
+  // WhatsApp oficial pela Judot: o número que envia e o template aprovado na Meta.
+  // A chave (JUDOT_TOKEN) NÃO fica aqui: ela é cadastrada como segredo na Cloudflare.
+  "vars": {
+    "JUDOT_PHONE_ID": "1466682026523682",
+    "JUDOT_TEMPLATE": "lembrete_treino"
+  },
   "observability": {
     "enabled": true
   }

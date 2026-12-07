@@ -222,4 +222,73 @@ r = await worker.fetch(new Request('https://bot.exemplo.workers.dev/'), env);
 assert.match(await r.text(), /Bot funcionando/);
 console.log('✓ todas as telas ok');
 
+// ---------- 15. WhatsApp oficial pela Judot ----------
+env.JUDOT_TOKEN = 'ck_live_teste';
+env.JUDOT_PHONE_ID = '1466682026523682';
+const judot = () => chamadas.filter((c) => c.metodo === 'whatsapp-send');
+let judotFalha = null;
+const fetchTg = globalThis.fetch;
+globalThis.fetch = async (url, opts) => {
+  if (String(url).endsWith('/whatsapp-send')) {
+    chamadas.push({ metodo: 'whatsapp-send', auth: opts.headers.Authorization, ...JSON.parse(opts.body) });
+    if (judotFalha) return new Response(JSON.stringify({ erro: judotFalha }), { status: 400 });
+    return new Response(JSON.stringify({ ok: true, id: 'wamid.X' }));
+  }
+  return fetchTg(url, opts);
+};
+// cadastro pede o WhatsApp
+const hHoje = Date.now() + 90 * 60000;
+await texto(ADMIN, '/novo');
+await texto(ADMIN, 'Nayara');
+await texto(ADMIN, `${diaTxt(hHoje)} ${localTime(hHoje)}`);
+assert.match(ultimaPara(ADMIN).text, /Qual o WhatsApp de <b>Nayara/);
+await texto(ADMIN, '12');
+assert.match(ultimaPara(ADMIN).text, /Não entendi o número/);
+await texto(ADMIN, '(98) 98127-8330');
+assert.match(ultimaPara(ADMIN).text, /📱 \(98\) 98127-8330/);
+assert.match(ultimaPara(ADMIN).text, /Recebe os lembretes pelo WhatsApp/);
+const nay = sqlite.prepare("SELECT * FROM alunos WHERE nome = 'Nayara'").get();
+assert.equal(nay.telefone, '5598981278330');
+// 30 min antes
+await botao(ADMIN, 'cf:antv:30');
+limpar();
+await _cron(env, hHoje - 31 * 60000);
+assert.equal(judot().length, 0, 'ainda cedo');
+await _cron(env, hHoje - 30 * 60000);
+assert.equal(judot().length, 1);
+const env1 = judot()[0];
+assert.equal(env1.auth, 'Bearer ck_live_teste');
+assert.equal(env1.para, '5598981278330');
+assert.equal(env1.phone_number_id, '1466682026523682');
+assert.equal(env1.tipo, 'template');
+assert.equal(env1.template.nome, 'lembrete_treino');
+assert.equal(env1.template.componentes[0].parameters[0].text, 'Nayara');
+await _cron(env, hHoje - 29 * 60000);
+assert.equal(judot().length, 1, 'não repete');
+assert.equal(chamadas.filter((c) => c.metodo === 'sendMessage' && c.chat_id !== ADMIN).length, 0, 'não vai pelo Telegram');
+await texto(ADMIN, '/hoje');
+assert.match(ultimaPara(ADMIN).text, /Nayara\n\s+📲 enviado no WhatsApp/);
+// falha na Judot avisa o personal
+judotFalha = 'Template não aprovado';
+const chaveNay = sqlite.prepare("SELECT chave FROM sessoes WHERE nome = 'Nayara'").get().chave;
+limpar();
+await botao(ADMIN, `it:env:${chaveNay}`, 60);
+assert.match(chamadas.find((c) => c.chat_id === ADMIN && c.metodo === 'sendMessage').text, /Não consegui mandar o lembrete no WhatsApp.*\n.*Template não aprovado/);
+judotFalha = null;
+// mudar e tirar o WhatsApp
+await botao(ADMIN, `al:tel:${nay.id}`);
+await texto(ADMIN, '+55 99 98477-6017');
+assert.equal(sqlite.prepare('SELECT telefone FROM alunos WHERE id = ?').get(nay.id).telefone, '5599984776017');
+await botao(ADMIN, `al:teldel:${nay.id}`);
+assert.equal(sqlite.prepare('SELECT telefone FROM alunos WHERE id = ?').get(nay.id).telefone, null);
+// pular o WhatsApp cai no convite do Telegram
+await texto(ADMIN, '/novo');
+await texto(ADMIN, 'Teste Sem Zap');
+await texto(ADMIN, 'seg 10h');
+await botao(ADMIN, 'al:semtel');
+assert.match(ultimaPara(ADMIN).text, /Teste Sem Zap<\/b> cadastrado.*[\s\S]*start=/);
+for (const d of ['menu', 'ag:0', 'al:lista', `al:ver:${nay.id}`, `al:tel:${nay.id}`]) await botao(ADMIN, d);
+assert.ok(!chamadas.some((c) => /undefined|NaN/.test(c.text || '')));
+console.log('✓ WhatsApp pela Judot: cadastro, 30 min antes, template, erro, editar');
+
 console.log('\nTODOS OS TESTES PASSARAM ✅');

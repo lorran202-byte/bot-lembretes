@@ -1,4 +1,4 @@
-# Bot de lembretes de treino (Telegram)
+# Bot de lembretes de treino (WhatsApp oficial pela Judot ou Telegram)
 
 Antes de cada treino, o aluno recebe no Telegram:
 
@@ -14,6 +14,22 @@ Ele toca num botão e você recebe na hora: **"✅ Maria Souza confirmou o trein
 - **Nada pra deixar ligado**: não precisa de celular velho nem de servidor.
 - **Oficial**: bots são permitidos pelo Telegram, então não há risco de bloqueio.
 - **Você administra tudo pelo Telegram**: cadastra alunos, vê quem confirmou, pausa em feriados.
+
+---
+
+## Lembretes pelo WhatsApp oficial (Judot)
+
+Se a chave da Judot estiver cadastrada, o aluno que tiver **WhatsApp cadastrado** recebe o lembrete no WhatsApp, pelo seu número conectado na Judot, com o template aprovado `lembrete_treino`:
+
+> Oi, Nayara! Você irá comparecer ao treino de hoje?
+>
+> `[ Sim, vou ]  [ Não vou ]`
+
+A resposta do aluno chega no **Inbox da Judot**. Você continua administrando tudo pelo Telegram (cadastrar aluno, horários, pausar).
+
+**Para ligar:** na Judot, em **Integrações › Chaves de API › Gerar chave**, crie uma chave. Na Cloudflare, em **Workers & Pages › bot-lembretes › Settings › Variables and Secrets**, adicione um segredo (**Secret**) chamado `JUDOT_TOKEN` com essa chave. O número que envia (`JUDOT_PHONE_ID`) e o nome do template (`JUDOT_TEMPLATE`) ficam no `wrangler.jsonc`.
+
+Depois, no bot do Telegram: **👥 Alunos › nome › 📱 Cadastrar WhatsApp**, e em **⚙️ Ajustes › ⏰ Quanto tempo antes** escolha **30 min**.
 
 ---
 
