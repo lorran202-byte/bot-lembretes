@@ -152,7 +152,7 @@ const todos = async (env, s, ...p) => (await sql(env, s, ...p).all()).results ||
 const um = (env, s, ...p) => sql(env, s, ...p).first();
 const exec = (env, s, ...p) => sql(env, s, ...p).run();
 
-const CONFIG_PADRAO = { personal: 'seu personal', antecedencia: '120', pausado: '0', admin: '', bot: '' };
+const CONFIG_PADRAO = { personal: 'seu personal', antecedencia: '120', prazo: '15', pausado: '0', admin: '', bot: '' };
 async function lerConfig(env) {
   const c = { ...CONFIG_PADRAO };
   for (const r of await todos(env, 'SELECT k, v FROM config')) c[r.k] = r.v;
@@ -242,6 +242,7 @@ const ROTULOS = {
   confirmado: '✅ confirmou',
   cancelado: '❌ não vai',
   pulado: '🚫 lembrete cancelado',
+  sem_resposta: '⚠️ não respondeu (considere que não vai)',
   sem_telegram: '⚠️ sem WhatsApp e sem Telegram ativado',
   erro: '⚠️ erro no envio',
   perdido: '— não enviado',
@@ -351,6 +352,10 @@ async function enviarLembrete(env, cfg, item, forcar = false) {
   }
 }
 
+const textoConfirmou = (s, mudou = false, via = '') => `✅ <b>${esc(s.nome)}</b> ${mudou ? 'mudou de ideia e ' : ''}confirmou o treino de ${esc(relativeDay(s.data))} às ${esc(s.hora)}.${via}`;
+const textoNaoVai = (s, mudou = false, via = '') => `❌ <b>${esc(s.nome)}</b> ${mudou ? 'mudou de ideia: ' : ''}<b>não vai</b> ao treino de ${esc(relativeDay(s.data))} às ${esc(s.hora)}.${via}`;
+const textoSemResposta = (s) => `⚠️ <b>${esc(s.nome)}</b> <b>não respondeu</b> ao lembrete do treino de ${esc(relativeDay(s.data))} às ${esc(s.hora)}. Considere que não vai.`;
+
 async function cron(env, agora = Date.now()) {
   await prepararBanco(env);
   const cfg = await lerConfig(env);
@@ -359,6 +364,17 @@ async function cron(env, agora = Date.now()) {
   for (const it of itens) {
     if (it.status !== 'agendado' || !it.aluno) continue;
     if (agora >= it.envio && agora < it.inicio - 5 * 60000) await enviarLembrete(env, cfg, it);
+  }
+  // sem resposta até o prazo (X min antes do treino): avisa o personal uma vez só
+  const prazo = Math.max(0, +cfg.prazo || 0) * 60000;
+  const semResp = await todos(env,
+    "SELECT * FROM sessoes WHERE status IN ('whatsapp', 'pendente') AND enviado IS NOT NULL AND inicio > ?", agora - 2 * 3600000);
+  for (const s of semResp) {
+    // dá pelo menos 10 min para responder, mesmo se o lembrete saiu em cima da hora
+    if (agora < Math.max(s.inicio - prazo, s.enviado + 10 * 60000)) continue;
+    const r = await exec(env, "UPDATE sessoes SET status = 'sem_resposta' WHERE chave = ? AND status IN ('whatsapp', 'pendente')", s.chave);
+    if (!r.meta || r.meta.changes !== 1) continue;
+    await avisarAdmin(env, cfg, textoSemResposta(s));
   }
   // limpeza: guarda só 60 dias de histórico
   if (new Date(agora).getUTCMinutes() === 7) {
@@ -465,10 +481,8 @@ async function respostaWhatsapp(env, ev) {
   const mudouIdeia = s.status === 'confirmado' || s.status === 'cancelado';
   await exec(env, 'UPDATE sessoes SET status = ?, respondido = ? WHERE chave = ?', novo, agora, s.chave);
   const cfg = await lerConfig(env);
-  const quando = `${relativeDay(s.data)} às ${s.hora}`;
-  await avisarAdmin(env, cfg, vai
-    ? `✅ <b>${esc(s.nome)}</b> ${mudouIdeia ? 'mudou de ideia e ' : ''}confirmou o treino de ${esc(quando)}. <i>(WhatsApp)</i>`
-    : `❌ <b>${esc(s.nome)}</b> ${mudouIdeia ? 'mudou de ideia: ' : ''}<b>não vai</b> ao treino de ${esc(quando)}. <i>(WhatsApp)</i>`);
+  const via = ' <i>(WhatsApp)</i>';
+  await avisarAdmin(env, cfg, vai ? textoConfirmou(s, mudouIdeia, via) : textoNaoVai(s, mudouIdeia, via));
   return novo;
 }
 
@@ -595,6 +609,8 @@ async function telaConvite(env, cfg, chat, msgId, id, novo = false) {
 }
 
 const ANTECEDENCIAS = [[30, '30 min'], [60, '1 hora'], [120, '2 horas'], [180, '3 horas'], [240, '4 horas'], [360, '6 horas'], [720, '12 horas'], [1440, '1 dia']];
+const PRAZOS = [[45, '45 min antes'], [30, '30 min antes'], [20, '20 min antes'], [15, '15 min antes'], [10, '10 min antes'], [0, 'na hora do treino']];
+const textoPrazo = (m) => (PRAZOS.find((x) => x[0] === +m) || [0, `${m} min antes`])[1];
 const textoAntecedencia = (m) => (ANTECEDENCIAS.find((x) => x[0] === +m) || [0, `${m} min`])[1];
 
 async function telaAjustes(env, cfg, chat, msgId) {
@@ -602,8 +618,10 @@ async function telaAjustes(env, cfg, chat, msgId) {
     `⚙️ <b>Ajustes</b>\n\n` +
     `Seu nome nas mensagens: <b>${esc(cfg.personal)}</b>\n` +
     `Enviar o lembrete: <b>${textoAntecedencia(cfg.antecedencia)} antes</b> do treino\n` +
+    `Avisar quem não respondeu: <b>${textoPrazo(cfg.prazo)}</b>\n` +
     `Lembretes: <b>${cfg.pausado === '1' ? '⏸ pausados' : '▶️ ligados'}</b>`, kb([
       [b('⏰ Quanto tempo antes', 'cf:ant')],
+      [b('⌛ Prazo para responder', 'cf:prz')],
       [b('✏️ Seu nome', 'cf:nome')],
       [b(cfg.pausado === '1' ? '▶️ Retomar lembretes' : '⏸ Pausar todos (feriado/férias)', 'cf:pausa')],
       [b('⬅️ Menu', 'menu')],
@@ -671,10 +689,23 @@ async function aoReceberMensagem(env, msg) {
   if (cmd === '/novo') return iniciarNovoAluno(env, chat);
   if (cmd === '/ajustes') { await salvarEstado(env, chat, null); return telaAjustes(env, cfg, chat); }
   if (cmd === '/ajuda') return enviar(env, chat, AJUDA);
+  if (cmd === '/simular') return simularAvisos(env, cfg, chat);
 
   const estado = await lerEstado(env, chat);
   if (!estado || !texto) return telaInicio(env, cfg, chat);
   return continuarConversa(env, cfg, chat, estado, texto);
+}
+
+/** Manda para o personal exemplos dos 3 avisos (nada é enviado a aluno nenhum). */
+async function simularAvisos(env, cfg, chat) {
+  const alunos = await lerAlunos(env);
+  const a = alunos.find((x) => x.horarios.length) || { nome: 'Aluno Exemplo', horarios: [{ hora: '16:00' }] };
+  const s = { nome: a.nome, data: localDate(), hora: a.horarios[0].hora };
+  await enviar(env, chat, `🧪 <b>Simulação</b> — é assim que você vai receber as respostas dos alunos. Nada foi enviado para ${esc(primeiroNome(a.nome))}.`);
+  await enviar(env, chat, '🧪 ' + textoConfirmou(s, false, ' <i>(WhatsApp)</i>'));
+  await enviar(env, chat, '🧪 ' + textoNaoVai(s, false, ' <i>(WhatsApp)</i>'));
+  await enviar(env, chat, '🧪 ' + textoSemResposta(s));
+  return enviar(env, chat, `<i>O aviso de "não respondeu" chega ${esc(textoPrazo(cfg.prazo))} do treino, se o aluno não tocar em nenhum botão. Para mudar: /ajustes › ⌛ Prazo para responder.</i>`);
 }
 
 const AJUDA =
@@ -683,7 +714,7 @@ const AJUDA =
   `2. Mande o link de convite para ele (pelo WhatsApp mesmo).\n` +
   `3. Quando ele tocar em <b>Iniciar</b>, está pronto.\n\n` +
   `Antes de cada treino o aluno recebe o lembrete com os botões ✅ Vou / ❌ Não vou, e você recebe o aviso aqui.\n\n` +
-  `Comandos: /menu /hoje /amanha /alunos /novo /ajustes`;
+  `Comandos: /menu /hoje /amanha /alunos /novo /ajustes /simular`;
 
 async function criarAluno(env, nome, hs, telefone) {
   const id = novoId(8);
@@ -846,6 +877,15 @@ async function aoTocarBotao(env, cq) {
       cfg = await lerConfig(env);
       aviso = `Lembrete ${textoAntecedencia(cfg.antecedencia)} antes ✅`;
       await telaAjustes(env, cfg, chat, msgId);
+    } else if (acao === 'prz') {
+      const linhas = [];
+      for (let i = 0; i < PRAZOS.length; i += 2) linhas.push(PRAZOS.slice(i, i + 2).map(([v, t]) => b((+cfg.prazo === v ? '• ' : '') + t, `cf:przv:${v}`)));
+      await mostrar(env, chat, msgId, '⌛ Se o aluno não responder ao lembrete, te aviso quanto tempo antes do treino?', kb([...linhas, [b('⬅️ Voltar', 'cf')]]));
+    } else if (acao === 'przv') {
+      await salvarConfig(env, 'prazo', Math.max(0, +arg || 0));
+      cfg = await lerConfig(env);
+      aviso = `Aviso de sem resposta: ${textoPrazo(cfg.prazo)} ✅`;
+      await telaAjustes(env, cfg, chat, msgId);
     } else if (acao === 'nome') {
       await salvarEstado(env, chat, { passo: 'nome_personal' });
       await mostrar(env, chat, msgId, `Como você quer aparecer nas mensagens? (atual: <b>${esc(cfg.personal)}</b>)`, kb([[b('Cancelar', 'cf')]]));
@@ -873,6 +913,7 @@ async function configurarComandos(env, adminChat) {
       { command: 'alunos', description: 'Ver e editar alunos' },
       { command: 'novo', description: 'Cadastrar aluno' },
       { command: 'ajustes', description: 'Ajustes' },
+      { command: 'simular', description: 'Ver exemplos dos avisos de resposta' },
       { command: 'ajuda', description: 'Como funciona' },
     ],
   }).catch(() => {});

@@ -329,4 +329,48 @@ assert.equal(chamadas.length, 0);
 assert.equal(lerEventoJudot({ a: { b: { wa_id: '5599984776017', text: { body: 'Sim, vou' } } } }).texto, 'Sim, vou');
 console.log('✓ resposta pelo WhatsApp: assinatura, sem o 9, mudou de ideia, aviso no Telegram');
 
+// ---------- 17. aviso de "não respondeu" e /simular ----------
+await botao(ADMIN, 'cf:antv:60');
+await botao(ADMIN, 'cf:przv:15');
+assert.equal(sqlite.prepare("SELECT v FROM config WHERE k='prazo'").get().v, '15');
+const amanha2 = addDays(localDate(), 2);
+sqlite.prepare('UPDATE alunos SET horarios = ?, ativo = 1 WHERE id = ?').run(JSON.stringify([{ dia: weekday(amanha2), hora: '16:00' }]), nay.id);
+sqlite.prepare("DELETE FROM sessoes").run();
+// lembrete às 15:00 (1 h antes)
+limpar();
+await _cron(env, toEpoch(amanha2, '14:59'));
+assert.equal(judot().length, 0);
+await _cron(env, toEpoch(amanha2, '15:00'));
+assert.equal(judot().length, 1, 'lembrete 1 h antes');
+// 15:44 ainda não avisa; 15:45 avisa uma vez
+limpar();
+await _cron(env, toEpoch(amanha2, '15:44'));
+assert.equal(chamadas.filter((c) => c.chat_id === ADMIN).length, 0);
+await _cron(env, toEpoch(amanha2, '15:45'));
+assert.match(ultimaPara(ADMIN).text, /⚠️ <b>Nayara<\/b> <b>não respondeu<\/b> ao lembrete do treino de .* às 16:00\. Considere que não vai\./);
+limpar();
+await _cron(env, toEpoch(amanha2, '15:46'));
+assert.equal(chamadas.filter((c) => c.chat_id === ADMIN).length, 0, 'avisa só uma vez');
+const chaveSR = sqlite.prepare('SELECT chave FROM sessoes WHERE aluno_id = ?').get(nay.id).chave;
+assert.equal(sqlite.prepare('SELECT status FROM sessoes WHERE chave = ?').get(chaveSR).status, 'sem_resposta');
+// quem já respondeu não recebe aviso de "não respondeu"
+sqlite.prepare("UPDATE sessoes SET status = 'confirmado'").run();
+limpar();
+await _cron(env, toEpoch(amanha2, '15:50'));
+assert.equal(chamadas.filter((c) => c.chat_id === ADMIN).length, 0);
+// /simular manda os 3 exemplos só para o personal
+limpar();
+await texto(ADMIN, '/simular');
+const sim = chamadas.filter((c) => c.metodo === 'sendMessage');
+assert.ok(sim.every((c) => c.chat_id === ADMIN));
+assert.equal(judot().length, 0, 'simulação não manda nada para aluno');
+const txt = sim.map((c) => c.text).join('\n');
+assert.match(txt, /confirmou o treino/);
+assert.match(txt, /<b>não vai<\/b> ao treino/);
+assert.match(txt, /<b>não respondeu<\/b>/);
+assert.match(txt, /15 min antes do treino/);
+await botao(ADMIN, 'cf:prz');
+assert.ok(!chamadas.some((c) => /undefined|NaN/.test(c.text || '')));
+console.log('✓ aviso de "não respondeu" 15 min antes + /simular');
+
 console.log('\nTODOS OS TESTES PASSARAM ✅');
